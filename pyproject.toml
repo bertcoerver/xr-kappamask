@@ -7,7 +7,7 @@ name = "xr-kappamask"
 dynamic = ["version"]
 description = "Apply lazy, chunked, KappaMasking to XArray objects holding Sentinel-2 scenes."
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.10"
 authors = [
     {name = "Bert Coerver", email = "b.coerver@mailbox.org"}
 ]
@@ -20,20 +20,31 @@ classifiers = [
 dependencies = [
     "dask",
     "numpy",
+    "onnxruntime",
     "xarray",
 ]
 
 [project.optional-dependencies]
+# open_safe reads a product's JPEG 2000 bands.
+safe = [
+    "rioxarray",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "pytest-xdist>=3.0",
-    "ipython>=8.0",
-    "ipykernel>=6.0",
+    "rioxarray",
+]
+# tools/convert_weights.py turns KappaZeta's Keras weights into the ONNX files the package runs.
+# TensorFlow 2.15 is the last with the Keras the network is written for; it needs Python 3.11 or older.
+convert = [
+    "tensorflow==2.15.*",
+    "tf2onnx",
+    "onnx==1.16.*",
 ]
 
 [tool.pytest.ini_options]
-addopts = "-n auto"
+testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

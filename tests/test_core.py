@@ -1,0 +1,159 @@
+"""Sub-tile lattice, band preparation and mosaic, with a stand-in for the network."""
+
+import dask.array as da
+import numpy as np
+import pytest
+import xarray as xr
+
+import xr_kappamask as xk
+from xr_kappamask import core
+
+
+# -- the lattice ----------------------------------------------------------------------
+
+def test_a_scene_has_upstreams_23_subtiles_a_side():
+    tiles = xk.subtiles(10980)
+    assert len(tiles) == 23
+    assert len(xk.subtiles(496)) == 1 and len(xk.subtiles(512)) == 2
+    assert tiles[0] == (0, 0, 496) and tiles[1] == (480, 496, 976)
+    assert tiles[-1] == (10560, 10576, 10980)
+
+
+@pytest.mark.parametrize("size", [100, 480, 496, 497, 512, 992, 1000, 10980])
+def test_what_the_subtiles_keep_covers_the_axis_once(size):
+    tiles = xk.subtiles(size)
+    assert tiles[0][1] == 0 and tiles[-1][2] == size
+    assert all(a[2] == b[1] for a, b in zip(tiles, tiles[1:]))
+    # Every kept pixel lies within the 512 its sub-tile reads.
+    assert all(start <= keep_from < keep_to <= start + 512 for start, keep_from, keep_to in tiles)
+
+
+def test_a_subtile_reads_512_256_and_85_pixels():
+    assert core._window(480, 10) == slice(480, 992)
+    assert core._window(480, 20) == slice(240, 496)
+    assert core._window(480, 60) == slice(80, 165)        # 80 and 5.33 of overlap, cut to 5
+
+
+# -- a scene and a stand-in network ---------------------------------------------------
+
+#: The largest scene that is one sub-tile: at 512 pixels a second one starts at 480.
+ONE = 496
+
+
+def _scene(rows=ONE, columns=ONE, level="L2A", lazy=True, fill=None):
+    """Three grids of one scene; each band holds its own number unless ``fill`` gives the 10 m values."""
+    grids = {10: {}, 20: {}, 60: {}}
+    for i, band in enumerate(xk.LEVELS[level]["bands"]):
+        r = xk.RESOLUTION[band]
+        shape = (-(-rows // (r // 10)), -(-columns // (r // 10)))
+        values = np.full(shape, 1000 * (i + 1), np.uint16)
+        if fill is not None and r == 10:
+            values = fill.astype(np.uint16)
+        grids[r][band] = (("y", "x"), da.from_array(values, chunks=256) if lazy else values)
+    return [xr.Dataset(grids[r]) for r in (10, 20, 60)]
+
+
+class _Network:
+    """Records what it is fed; calls a pixel class 1 where the first band of the network is bright."""
+
+    def __init__(self):
+        self.fed = []
+
+    def get_inputs(self):
+        return [type("Input", (), {"name": "bands"})()]
+
+    def run(self, _, feed):
+        x = feed["bands"]
+        self.fed.append(x)
+        probability = np.zeros(x.shape[:3] + (6,), np.float32)
+        np.put_along_axis(probability, (x[..., :1] > 0.5).astype(int) + 0, 1.0, axis=-1)
+        return [probability]
+
+
+@pytest.fixture
+def network(monkeypatch):
+    net = _Network()
+    monkeypatch.setattr(core, "_session", lambda path: net)
+    return net
+
+
+def test_the_bands_reach_the_network_in_its_order_and_scale(network):
+    xk.kappamask(*_scene()).compute()
+    (fed,) = network.fed
+    assert fed.shape == (1, 512, 512, 14) and fed.dtype == np.float32
+    # Band i holds 1000 * (i + 1): its digital number over 65535, over its maximum.
+    expected = 1000 * np.arange(1, 15) / 65535 / np.asarray(xk.LEVELS["L2A"]["maximum"])
+    np.testing.assert_allclose(fed[0, 100, 100], expected, rtol=1e-6)
+
+
+def test_offsets_shift_the_numbers_once_and_the_maximum_twice(network):
+    offsets = np.full(13, -1000.0)
+    xk.kappamask(*_scene(level="L1C"), level="L1C", offsets=offsets).compute()
+    maximum = np.asarray(xk.LEVELS["L1C"]["maximum"])
+    numbers = 1000 * np.arange(1, 14)
+    expected = ((numbers - 1000) / 65535) / (maximum - 2000 / 65535)
+    np.testing.assert_allclose(network.fed[0][0, 0, 0], expected, rtol=1e-5, atol=1e-7)
+
+
+def test_the_mask_is_the_scene_put_back_together(network):
+    # AOT is the network's first band and a 10 m one: make it a pattern, and
+    # the stand-in's class 1 must come back in exactly that pattern.
+    rows, columns = 1080, 600
+    rng = np.random.default_rng(0)
+    bright = rng.random((rows, columns)) > 0.5
+    threshold = 0.5 * xk.LEVELS["L2A"]["maximum"][0] * 65535
+    scene = _scene(rows, columns, fill=np.where(bright, 2 * threshold, 0))
+    scene[0]["B02"] = scene[0]["B02"] * 0 + 2000          # only AOT carries the pattern
+    mask = xk.kappamask(*scene)
+    assert mask.shape == (rows, columns) and mask.dtype == np.uint8
+    assert mask.data.numblocks == (3, 2)
+    assert (mask.values == bright).all()
+    assert len(network.fed) == 6
+
+
+def test_selecting_an_area_computes_only_its_subtiles(network):
+    mask = xk.kappamask(*_scene(rows=1080, columns=1080))
+    mask.isel(y=slice(0, 100), x=slice(600, 700)).compute()
+    assert len(network.fed) == 1
+
+
+def test_lazy_in_lazy_out_and_numpy_in_numpy_out(network):
+    assert isinstance(xk.kappamask(*_scene()).data, da.Array)
+    assert isinstance(xk.kappamask(*_scene(lazy=False)).data, np.ndarray)
+
+
+def test_a_time_dimension_is_kept(network):
+    scene = [grid.expand_dims(time=np.array(["2022-01-03", "2022-01-08"], "datetime64[ns]")) for grid in _scene()]
+    mask = xk.kappamask(*scene)
+    assert mask.dims == ("time", "y", "x") and mask.sizes["time"] == 2
+    mask.compute()
+    assert len(network.fed) == 2
+
+
+def test_the_mask_says_what_its_numbers_mean(network):
+    mask = xk.kappamask(*_scene())
+    assert mask.attrs["flag_meanings"].split()[xk.CLEAR] == "clear"
+    assert mask.attrs["flag_values"] == [0, 1, 2, 3, 4, 5]
+
+
+def test_a_missing_band_and_a_foreign_grid_are_refused(network):
+    r10, r20, r60 = _scene()
+    with pytest.raises(ValueError, match="band B8A is missing from the 20 m"):
+        xk.kappamask(r10, r20.drop_vars("B8A"), r60)
+    with pytest.raises(ValueError, match="must be one scene's"):
+        xk.kappamask(r10, r20.isel(x=slice(0, 200)), r60)
+    with pytest.raises(ValueError, match="level must be one of"):
+        xk.kappamask(r10, r20, r60, level="L3")
+
+
+def test_no_network_says_how_to_get_one(tmp_path):
+    core._session.cache_clear()
+    with pytest.raises(FileNotFoundError, match="convert_weights.py"):
+        xk.kappamask(*_scene(), weights=tmp_path / "nothing.onnx").compute()
+
+
+@pytest.mark.skipif(not xk.weights_path("L2A").exists(), reason="needs the converted network")
+def test_the_real_network_labels_every_pixel():
+    core._session.cache_clear()
+    mask = xk.kappamask(*_scene(lazy=False))
+    assert mask.shape == (ONE, ONE) and set(np.unique(mask)) <= set(range(6))
