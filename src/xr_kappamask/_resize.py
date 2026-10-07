@@ -9,12 +9,20 @@ applied down the columns first and then along the rows, each pass rounded to a
 16-bit integer.
 """
 
+import threading
 from functools import lru_cache
 
 import numpy as np
 
 SUPPORT = 4.0
 QUANTUM = 65535
+
+#: One resize at a time. The mask is computed sub-tile by sub-tile from several
+#: threads, and numpy's matrix product, called from threads side by side, was
+#: seen to return garbage: ``(w @ a) @ w.T`` with numpy 2.5.1 on conda-forge's
+#: OpenBLAS 0.3.33 (OpenMP) on Apple silicon, and not with numpy 1.26. BLAS
+#: spreads one product over the cores itself, so the lock costs nothing.
+_ONE_AT_A_TIME = threading.Lock()
 
 
 def _blackman_sinc(x: np.ndarray) -> np.ndarray:
@@ -53,5 +61,6 @@ def resize(image: np.ndarray, size: int, quantum: int = QUANTUM) -> np.ndarray:
     rows, columns = image.shape[-2:]
     if (rows, columns) == (size, size):
         return np.asarray(image, dtype=np.uint16)
-    down = _to_quantum(weights(rows, size) @ image.astype(np.float64), quantum)
-    return _to_quantum(down @ weights(columns, size).T, quantum).astype(np.uint16)
+    with _ONE_AT_A_TIME:
+        down = _to_quantum(weights(rows, size) @ image.astype(np.float64), quantum)
+        return _to_quantum(down @ weights(columns, size).T, quantum).astype(np.uint16)

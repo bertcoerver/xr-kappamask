@@ -19,6 +19,9 @@ module is the same computation as one lazy array:
 
 The result is a dask array with one block per sub-tile, so selecting an area
 computes the sub-tiles under it and no other.
+
+A part of a scene can be labelled on the scene's own lattice too, when it says
+where in the scene it lies: see ``corner`` of :func:`kappamask`.
 """
 
 from __future__ import annotations
@@ -130,6 +133,12 @@ def _window(start: int, resolution: int) -> slice:
     return slice(first, first + STEP // f + OVERLAP // f)
 
 
+def _whole(size: int, corner: int, scene: int) -> list[tuple[int, int, int]]:
+    """The scene's sub-tiles along one axis that ``size`` pixels from ``corner`` hold whole."""
+    return [(start, keep_from, keep_to) for start, keep_from, keep_to in subtiles(scene)
+            if corner <= start and min(start + TILE, scene) <= corner + size]
+
+
 def _pad(block: np.ndarray, rows: int, columns: int) -> np.ndarray:
     """``block`` (band, y, x) grown to ``rows`` x ``columns`` by repeating its last row and column."""
     short = ((0, 0), (0, rows - block.shape[1]), (0, columns - block.shape[2]))
@@ -150,15 +159,22 @@ def _predict(blocks: Sequence[np.ndarray], order: Sequence[int], scale: np.ndarr
     return probability[0].argmax(axis=-1).astype(np.uint8)[keep]
 
 
-def _mask(arrays: Mapping[int, da.Array | np.ndarray], order, scale, shift, path) -> da.Array:
-    """The mask of one scene as a dask array, a block per sub-tile."""
+def _mask(arrays: Mapping[int, da.Array | np.ndarray], order, scale, shift, path,
+          corner: tuple[int, int], scene: tuple[int, int]) -> da.Array:
+    """The mask of one scene, or of the sub-tiles a part of it holds whole, a block per sub-tile."""
     rows, columns = arrays[10].shape[-2:]
     predict = dask.delayed(_predict, pure=True)
+
+    def window(start, resolution, axis):
+        # In the pixels of the arrays, which start at `corner` of the scene.
+        w, shift = _window(start, resolution), corner[axis] // (resolution // 10)
+        return slice(w.start - shift, w.stop - shift)
+
     grid = []
-    for y0, y_from, y_to in subtiles(rows):
+    for y0, y_from, y_to in _whole(rows, corner[0], scene[0]):
         row = []
-        for x0, x_from, x_to in subtiles(columns):
-            blocks = [arrays[r][:, _window(y0, r), _window(x0, r)] for r in (10, 20, 60)]
+        for x0, x_from, x_to in _whole(columns, corner[1], scene[1]):
+            blocks = [arrays[r][:, window(y0, r, 0), window(x0, r, 1)] for r in (10, 20, 60)]
             keep = (slice(y_from - y0, y_to - y0), slice(x_from - x0, x_to - x0))
             row.append(da.from_delayed(predict(blocks, order, scale, shift, path, keep),
                                        shape=(y_to - y_from, x_to - x_from), dtype=np.uint8))
@@ -174,6 +190,8 @@ def kappamask(
     level: str = "L2A",
     offsets: Sequence[float] | None = None,
     weights: str | os.PathLike | None = None,
+    corner: tuple[int, int] | None = None,
+    scene: tuple[int, int] = (10980, 10980),
 ) -> xr.DataArray:
     """KappaMask's classes for a Sentinel-2 scene, at 10 m.
 
@@ -202,6 +220,13 @@ def kappamask(
     network sees a whole sub-tile at once, so the same pixel can come out
     differently on another lattice: give whole scenes to get upstream's, and
     select the area afterwards.
+
+    Or give a part of a scene and say where it lies: ``corner`` is the
+    ``(row, column)`` of the grids' top-left pixel in the scene, in 10 m pixels,
+    a multiple of 6 so that the three grids share it, and ``scene`` the scene's
+    size in 10 m pixels. The sub-tiles are then the scene's own, and the mask
+    covers what the sub-tiles lying whole within the part keep: up to 512
+    pixels less than the part on each side, so cut the part generously.
     """
     if level not in LEVELS:
         raise ValueError(f"level must be one of {sorted(LEVELS)}, not {level!r}")
@@ -211,6 +236,16 @@ def kappamask(
         if name not in grids[RESOLUTION[name]]:
             raise ValueError(f"band {name} is missing from the {RESOLUTION[name]} m dataset")
     rows, columns = r10.sizes["y"], r10.sizes["x"]
+    if corner is None:
+        corner, scene = (0, 0), (rows, columns)
+    elif any(c % 6 for c in corner):
+        raise ValueError(f"corner must be a multiple of 6 pixels both ways, for the 60 m grid to share it: {corner}")
+    kept = [_whole(n, c, m) for n, c, m in zip((rows, columns), corner, scene)]
+    if not all(kept):
+        raise ValueError(
+            f"{rows} x {columns} pixels from {corner} hold no whole sub-tile of a scene of "
+            f"{scene[0]} x {scene[1]}: they start every {STEP} pixels and are {TILE} wide"
+        )
     for resolution in (20, 60):
         f = resolution // 10
         expected = (-(-rows // f), -(-columns // f))
@@ -241,12 +276,15 @@ def kappamask(
     for t in range(times or 1):
         arrays = {}
         for r in (10, 20, 60):
-            scene = grids[r] if times is None else grids[r].isel(time=t)
-            arrays[r] = da.stack([da.asarray(scene[n].transpose("y", "x").data) for n in per_grid[r]])
-        masks.append(_mask(arrays, order, scale, shift, path))
+            grid = grids[r] if times is None else grids[r].isel(time=t)
+            arrays[r] = da.stack([da.asarray(grid[n].transpose("y", "x").data) for n in per_grid[r]])
+        masks.append(_mask(arrays, order, scale, shift, path, corner, scene))
     data = masks[0] if times is None else da.stack(masks)
 
-    coords = {k: r10.coords[k] for k in ("time", "y", "x", "spatial_ref") if k in r10.coords}
+    # What the sub-tiles keep: all of a whole scene, less of a part of one.
+    covered = r10.isel({dim: slice(tiles[0][1] - c, tiles[-1][2] - c)
+                        for dim, tiles, c in zip(("y", "x"), kept, corner)})
+    coords = {k: covered.coords[k] for k in ("time", "y", "x", "spatial_ref") if k in covered.coords}
     out = xr.DataArray(
         data, dims=("y", "x") if times is None else ("time", "y", "x"), coords=coords, name="kappamask",
         attrs={"long_name": "KappaMask classification", "flag_values": list(range(len(CLASSES))),

@@ -111,6 +111,43 @@ def test_the_mask_is_the_scene_put_back_together(network):
     assert len(network.fed) == 6
 
 
+class _Striped:
+    """A network that labels by where a pixel sits in its sub-tile: bands of 64 columns."""
+
+    get_inputs = _Network.get_inputs
+
+    def run(self, _, feed):
+        probability = np.zeros(feed["bands"].shape[:3] + (6,), np.float32)
+        stripes = np.broadcast_to((np.arange(512) // 64 % 6)[None, None, :, None], probability.shape[:3] + (1,))
+        np.put_along_axis(probability, stripes, 1.0, axis=-1)
+        return [probability]
+
+
+def test_a_part_of_a_scene_is_labelled_on_the_scenes_lattice(monkeypatch):
+    monkeypatch.setattr(core, "_session", lambda path: _Striped())
+    r10, r20, r60 = (grid.assign_coords(y=np.arange(grid.sizes["y"]), x=np.arange(grid.sizes["x"]))
+                     for grid in _scene(1500, 1500))
+    whole = xk.kappamask(r10, r20, r60).compute()
+
+    part = [grid.isel(y=slice(480 // f, None), x=slice(240 // f, 1260 // f)) for grid, f in ((r10, 1), (r20, 2), (r60, 6))]
+    mask = xk.kappamask(*part, corner=(480, 240), scene=(1500, 1500)).compute()
+    # Rows: the sub-tiles from 480, 960 and 1440, to the scene's edge. Columns: from 480 alone,
+    # as the one from 0 starts before the part and the one from 960 ends after it.
+    assert (mask.y[0], mask.y[-1], mask.x[0], mask.x[-1]) == (496, 1499, 496, 975)
+    xr.testing.assert_equal(mask, whole.sel(y=mask.y, x=mask.x))
+    # Laid out from its own corner, the same part comes out otherwise.
+    own = xk.kappamask(*part).compute()
+    assert not (own.sel(y=mask.y, x=mask.x) == mask).all()
+
+
+def test_a_part_must_share_the_60_m_grid_and_hold_a_subtile(network):
+    r10, r20, r60 = _scene(600, 600)
+    with pytest.raises(ValueError, match="multiple of 6"):
+        xk.kappamask(r10, r20, r60, corner=(10, 0))
+    with pytest.raises(ValueError, match="no whole sub-tile"):
+        xk.kappamask(r10, r20, r60, corner=(60, 60))
+
+
 def test_selecting_an_area_computes_only_its_subtiles(network):
     mask = xk.kappamask(*_scene(rows=1080, columns=1080))
     mask.isel(y=slice(0, 100), x=slice(600, 700)).compute()

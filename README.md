@@ -57,8 +57,23 @@ grids must be one scene's: the same top-left corner, 2 and 6 pixels of the first
 those bands on those grids.
 
 **Give whole scenes, select afterwards.** The network sees a sub-tile at once, so a pixel can come out
-differently when the sub-tiles lie elsewhere. They are laid out from the top-left corner of what you pass: a
-whole scene gets upstream's lattice, a cut-out gets its own.
+differently when the sub-tiles lie elsewhere: on a lattice half a step off, 2 to 3% of a scene changed between
+clear and not clear. They are laid out from the top-left corner of what you pass: a whole scene gets upstream's
+lattice, a cut-out gets its own.
+
+**Or give a part and say where it lies.** Reading a whole scene to mask a small area is 14 bands of 110 km. With
+`corner`, the part's top-left pixel in the scene, the sub-tiles are the scene's own:
+
+```python
+part = dict(x=slice(304800, 314760), y=slice(9928000, 9918040))        # 996 x 996 pixels at 10 m
+mask = xk.kappamask(scene.r10.sel(**part), scene.r20.sel(**part), scene.r60.sel(**part),
+                    level=scene.level, corner=(7200, 480))             # (row, column), in 10 m pixels
+```
+
+The mask then covers what the sub-tiles lying whole within the part keep, and is the whole scene's mask there,
+pixel for pixel. Cut the part along the lattice: a start that is a multiple of 480 pixels, and 512 more than a
+multiple of 480 long (rounded up to a multiple of 6, for the 60 m grid). `corner` itself must be a multiple
+of 6, and `scene` gives the scene's size where it is not 10980 pixels.
 
 Numpy-backed input is computed right away; dask-backed input returns a lazy result.
 
@@ -100,6 +115,10 @@ Not followed:
 Checked against upstream's parts, not against its output: the resize against GraphicsMagick itself (in the
 tests, when `gm` is installed), the exported network against Keras. A full `km_predict` run was not available
 to compare with.
+
+One resize runs at a time, behind a lock. The mask is computed from several threads, and numpy's matrix product
+called from threads side by side was seen to return garbage without a word (`(w @ a) @ w.T`, numpy 2.5.1 on
+conda-forge's OpenBLAS 0.3.33 with OpenMP, Apple silicon; not with numpy 1.26). A test compares the two.
 
 ## Development
 

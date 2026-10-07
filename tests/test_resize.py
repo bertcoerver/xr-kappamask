@@ -68,3 +68,16 @@ def test_it_is_graphicsmagick_to_the_bit(tmp_path, n):
     subprocess.run(["gm", "convert", str(tmp_path / "in.pgm"), "-filter", "Sinc", "-resize", "512x512!",
                     str(tmp_path / "out.pgm")], check=True)
     assert (resize(image, 512, quantum=255) == _pgm(tmp_path / "out.pgm")).all()
+
+
+def test_resizes_from_several_threads_are_those_of_one():
+    # The mask is computed from threads, and a BLAS that is not safe there
+    # returns garbage without a word; see _ONE_AT_A_TIME.
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(0)
+    blocks = [rng.integers(0, 12000, (6, 256, 256), dtype=np.uint16) for _ in range(16)]
+    alone = [resize(block, 512) for block in blocks]
+    with ThreadPoolExecutor(8) as pool:
+        together = list(pool.map(lambda block: resize(block, 512), blocks))
+    assert all((a == b).all() for a, b in zip(alone, together))
