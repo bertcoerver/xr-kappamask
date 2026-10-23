@@ -89,7 +89,15 @@ def weights_path(level: str) -> Path:
 
 @lru_cache(maxsize=4)
 def _session(path: str):
-    """One network per file and process; its ``run`` is safe to call from several threads."""
+    """One network per file and process; its ``run`` is safe to call from several threads.
+
+    Without onnxruntime's CPU memory arena. The arena never gives memory back
+    and grows by doubling, so with runs from several threads it holds about
+    0.45 GB per concurrent run for the life of the process, and more after
+    every extension; with plain allocation a run holds about 0.2 GB while it
+    runs and nothing after, at the same speed (measured, 22 October 2026,
+    eight and sixteen runs at once of the L2A network on 512 x 512 sub-tiles).
+    """
     import onnxruntime
 
     if not os.path.exists(path):
@@ -97,7 +105,9 @@ def _session(path: str):
             f"no KappaMask network at {path}. Make one with tools/convert_weights.py, "
             "and pass its path as `weights` or put it where xr_kappamask.weights_path() looks."
         )
-    return onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
+    options = onnxruntime.SessionOptions()
+    options.enable_cpu_mem_arena = False
+    return onnxruntime.InferenceSession(path, options, providers=["CPUExecutionProvider"])
 
 
 def subtiles(size: int) -> list[tuple[int, int, int]]:
