@@ -60,7 +60,11 @@ def resize(image: np.ndarray, size: int, quantum: int = QUANTUM) -> np.ndarray:
     """
     rows, columns = image.shape[-2:]
     if (rows, columns) == (size, size):
-        return np.asarray(image, dtype=np.uint16)
+        if image.dtype == np.uint16:
+            return image
+        # Clamped and rounded as a resized band is, where a plain cast would
+        # wrap (a negative number becomes a bright one) and truncate.
+        return _to_quantum(image.astype(np.float64), quantum).astype(np.uint16)
     with _ONE_AT_A_TIME:
         down = _to_quantum(weights(rows, size) @ image.astype(np.float64), quantum)
         return _to_quantum(down @ weights(columns, size).T, quantum).astype(np.uint16)

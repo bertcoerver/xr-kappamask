@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import xml.etree.ElementTree as ET
-from glob import glob
+from glob import escape, glob
 from typing import NamedTuple
 
 import numpy as np
@@ -54,10 +54,11 @@ def open_safe(path: str | os.PathLike, chunks: int = 1024) -> Scene:
     level = "L2A" if "_MSIL2A_" in name else "L1C"
     bands = LEVELS[level]["bands"]
     grids: dict[int, dict[str, xr.DataArray]] = {10: {}, 20: {}, 60: {}}
+    folder = escape(path)  # the product's own name may hold [ or ], which glob would read as a set
     for band in bands:
         resolution = RESOLUTION[band]
-        pattern = (f"{path}/GRANULE/*/IMG_DATA/R{resolution}m/*_{band}_{resolution}m.jp2" if level == "L2A"
-                   else f"{path}/GRANULE/*/IMG_DATA/*_{band}.jp2")
+        pattern = (f"{folder}/GRANULE/*/IMG_DATA/R{resolution}m/*_{band}_{resolution}m.jp2" if level == "L2A"
+                   else f"{folder}/GRANULE/*/IMG_DATA/*_{band}.jp2")
         files = glob(pattern)
         if len(files) != 1:
             raise FileNotFoundError(f"expected one file for band {band} at {pattern}, found {len(files)}")

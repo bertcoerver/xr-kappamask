@@ -27,6 +27,7 @@ where in the scene it lies: see ``corner`` of :func:`kappamask`.
 from __future__ import annotations
 
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -85,6 +86,12 @@ def weights_path(level: str) -> Path:
     """
     folder = os.environ.get("XR_KAPPAMASK_WEIGHTS", Path.home() / ".cache" / "xr-kappamask")
     return Path(folder) / f"{level.lower()}_deeplabv3plus.onnx"
+
+
+#: One thread at a time asks for the network. ``lru_cache`` does not hold its
+#: callers back while the first one loads, so the threads that start a mask
+#: together would each load it (98 MB a copy) and all but one be thrown away.
+_LOADING = threading.Lock()
 
 
 @lru_cache(maxsize=4)
@@ -164,7 +171,8 @@ def _predict(blocks: Sequence[np.ndarray], order: Sequence[int], scale: np.ndarr
         full.append(resize(_pad(np.asarray(block), n, n), TILE))
     bands = np.concatenate(full)[list(order)].astype(np.float64)
     features = np.clip((bands / QUANTUM + shift[:, None, None]) / scale[:, None, None], 0, None)
-    session = _session(path)
+    with _LOADING:
+        session = _session(path)
     probability = session.run(None, {session.get_inputs()[0].name: np.moveaxis(features, 0, -1)[None].astype(np.float32)})[0]
     return probability[0].argmax(axis=-1).astype(np.uint8)[keep]
 
@@ -177,8 +185,8 @@ def _mask(arrays: Mapping[int, da.Array | np.ndarray], order, scale, shift, path
 
     def window(start, resolution, axis):
         # In the pixels of the arrays, which start at `corner` of the scene.
-        w, shift = _window(start, resolution), corner[axis] // (resolution // 10)
-        return slice(w.start - shift, w.stop - shift)
+        w, offset = _window(start, resolution), corner[axis] // (resolution // 10)
+        return slice(w.start - offset, w.stop - offset)
 
     grid = []
     for y0, y_from, y_to in _whole(rows, corner[0], scene[0]):
