@@ -79,7 +79,15 @@ Numpy-backed input is computed right away; dask-backed input returns a lazy resu
 
 ## The network
 
-The package runs ONNX files, which it does not ship. Make them once from KappaZeta's Keras weights:
+The package runs KappaZeta's network as an ONNX file of 98 MB, which is not in the wheel. The first time a mask
+is computed, `kappamask` downloads the file for the scene's level from this repository's release
+[`weights-2022-09-13`](https://github.com/bertcoerver/xr-kappamask/releases/tag/weights-2022-09-13) into `~/.cache/xr-kappamask` (or `$XR_KAPPAMASK_WEIGHTS`) and checks its sha256; `xr_kappamask.fetch_weights("L2A")`
+does the same ahead of time. Pass `weights=` to run a file of your own. A sub-tile takes about half a second on a
+laptop CPU; a whole scene has 529.
+
+The files are KappaZeta's weights (`model_weights/2022-09-13`, the default of `km_predict` 2.4), converted once
+and passed on under `km_predict`'s Apache-2.0 licence: see [`weights/README.md`](weights/README.md). To make them
+yourself:
 
 ```bash
 git clone https://github.com/kappazeta/km_predict
@@ -87,11 +95,9 @@ pip install -e ".[convert]"                  # TensorFlow 2.15, so Python 3.11 o
 python tools/convert_weights.py km_predict
 ```
 
-This builds the network with `km_predict`'s own code, loads the weights `km_predict` downloads
-(`model_weights/2022-09-13`), exports them and checks the export against Keras: the same class in every pixel
-of a random sub-tile. The files land in `~/.cache/xr-kappamask` (or `$XR_KAPPAMASK_WEIGHTS`), where `kappamask`
-looks unless you pass `weights=`. Running needs neither TensorFlow nor `km_predict`. A sub-tile takes about half
-a second on a laptop CPU; a whole scene has 529.
+This builds the network with `km_predict`'s own code, loads the weights `km_predict` downloads, exports them and
+checks the export against Keras: the same class in every pixel of a random sub-tile. Running needs neither
+TensorFlow nor `km_predict`.
 
 ## Where it follows upstream to the letter, and where not
 

@@ -26,8 +26,10 @@ where in the scene it lies: see ``corner`` of :func:`kappamask`.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
+import urllib.request
 from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -82,10 +84,63 @@ def weights_path(level: str) -> Path:
 
     ``$XR_KAPPAMASK_WEIGHTS`` if set, else ``~/.cache/xr-kappamask``; the file is
     ``l2a_deeplabv3plus.onnx`` or ``l1c_deeplabv3plus.onnx``, as
-    ``tools/convert_weights.py`` writes them.
+    ``tools/convert_weights.py`` writes them and :func:`fetch_weights` downloads them.
     """
     folder = os.environ.get("XR_KAPPAMASK_WEIGHTS", Path.home() / ".cache" / "xr-kappamask")
     return Path(folder) / f"{level.lower()}_deeplabv3plus.onnx"
+
+
+#: Where the networks are downloaded from: the release of this package's
+#: repository that holds KappaZeta's weights of 2022-09-13 converted to ONNX
+#: (see ``weights/README.md`` there). ``$XR_KAPPAMASK_WEIGHTS_URL`` names
+#: another folder with the same files (a mirror, a ``file://`` folder).
+WEIGHTS_URL = "https://github.com/bertcoerver/xr-kappamask/releases/download/weights-2022-09-13"
+
+#: The sha256 of each network: a download that does not match is not kept.
+WEIGHTS_SHA256 = {
+    "L2A": "f46621f2383223f505613ccf30651ff7a7c917d76de09ff009d24503afcb1728",
+    "L1C": "c80cf10cac051bfe3c94d8c31eca5d4a4d886c0ddea2e2a126d22815fddec34c",
+}
+
+
+def fetch_weights(level: str) -> Path:
+    """The network for ``level`` at :func:`weights_path`, downloaded when it is not there yet (98 MB).
+
+    The download is written beside its place and moved there once its sha256
+    is right, so a broken or interrupted one leaves nothing that would be
+    read as a network. A file that is already there is not checked: it may be
+    one of your own making (``tools/convert_weights.py``).
+    """
+    if level not in WEIGHTS_SHA256:
+        raise ValueError(f"no KappaMask network for level {level!r}; one of {sorted(WEIGHTS_SHA256)}")
+    path = weights_path(level)
+    if path.exists():
+        return path
+    url = f"{os.environ.get('XR_KAPPAMASK_WEIGHTS_URL', WEIGHTS_URL).rstrip('/')}/{path.name}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.partial")
+    digest = hashlib.sha256()
+    try:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, open(partial, "wb") as out:
+                while block := response.read(1 << 20):
+                    out.write(block)
+                    digest.update(block)
+        except OSError as error:
+            raise FileNotFoundError(
+                f"no KappaMask network at {path}, and the download of {url} failed ({error}). Put the file "
+                "there yourself, or pass its path as `weights`."
+            ) from error
+        if digest.hexdigest() != WEIGHTS_SHA256[level]:
+            raise ValueError(
+                f"the download of {url} is not the {level} network: sha256 {digest.hexdigest()}, "
+                f"expected {WEIGHTS_SHA256[level]}. Nothing was kept."
+            )
+        os.replace(partial, path)
+    finally:
+        if partial.exists():
+            partial.unlink()
+    return path
 
 
 #: One thread at a time asks for the network. ``lru_cache`` does not hold its
@@ -107,10 +162,15 @@ def _session(path: str):
     """
     import onnxruntime
 
+    # The default place, with nothing there yet: the first mask of this machine. Its caller holds
+    # ``_LOADING``, so one thread downloads and the others wait for it.
+    for level in WEIGHTS_SHA256:
+        if not os.path.exists(path) and Path(path) == weights_path(level):
+            fetch_weights(level)
     if not os.path.exists(path):
         raise FileNotFoundError(
-            f"no KappaMask network at {path}. Make one with tools/convert_weights.py, "
-            "and pass its path as `weights` or put it where xr_kappamask.weights_path() looks."
+            f"no KappaMask network at {path}. Leave `weights` out to have it downloaded "
+            "(xr_kappamask.fetch_weights), or make one with tools/convert_weights.py."
         )
     options = onnxruntime.SessionOptions()
     options.enable_cpu_mem_arena = False

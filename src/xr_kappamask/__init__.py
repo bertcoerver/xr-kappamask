@@ -3,7 +3,7 @@
 from importlib.metadata import version, PackageNotFoundError
 
 from .core import (
-    kappamask, subtiles, weights_path, CLASSES, LEVELS, RESOLUTION,
+    kappamask, subtiles, weights_path, fetch_weights, CLASSES, LEVELS, RESOLUTION,
     UNDEFINED, CLEAR, CLOUD_SHADOW, SEMI_TRANSPARENT, CLOUD, MISSING,
 )
 from .safe import open_safe, Scene
@@ -19,6 +19,7 @@ __all__ = [
     "Scene",
     "subtiles",
     "weights_path",
+    "fetch_weights",
     "CLASSES",
     "LEVELS",
     "RESOLUTION",

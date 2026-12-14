@@ -189,6 +189,55 @@ def test_no_network_says_how_to_get_one(tmp_path):
         xk.kappamask(*_scene(), weights=tmp_path / "nothing.onnx").compute()
 
 
+def _served(tmp_path, monkeypatch, content=b"a network, for the sake of the test"):
+    """A folder that stands in for the repository's, with one file in it, and an empty place for the download."""
+    import hashlib
+
+    served, cache = tmp_path / "served", tmp_path / "cache"
+    served.mkdir()
+    (served / "l2a_deeplabv3plus.onnx").write_bytes(content)
+    monkeypatch.setenv("XR_KAPPAMASK_WEIGHTS", str(cache))
+    monkeypatch.setenv("XR_KAPPAMASK_WEIGHTS_URL", served.as_uri())
+    monkeypatch.setitem(core.WEIGHTS_SHA256, "L2A", hashlib.sha256(b"a network, for the sake of the test").hexdigest())
+    return cache
+
+
+def test_the_network_is_downloaded_once_to_where_it_is_looked_for(tmp_path, monkeypatch):
+    cache = _served(tmp_path, monkeypatch)
+    path = xk.fetch_weights("L2A")
+    assert path == xk.weights_path("L2A") == cache / "l2a_deeplabv3plus.onnx"
+    assert path.read_bytes() == b"a network, for the sake of the test"
+    monkeypatch.setenv("XR_KAPPAMASK_WEIGHTS_URL", (tmp_path / "gone").as_uri())
+    assert xk.fetch_weights("L2A") == path                                         # there already: nothing is asked
+
+
+def test_a_download_that_is_not_the_network_is_not_kept(tmp_path, monkeypatch):
+    cache = _served(tmp_path, monkeypatch, content=b"something else")
+    with pytest.raises(ValueError, match="sha256"):
+        xk.fetch_weights("L2A")
+    assert not list(cache.iterdir())
+
+
+def test_a_failed_download_says_where_the_file_goes(tmp_path, monkeypatch):
+    cache = _served(tmp_path, monkeypatch)
+    monkeypatch.setenv("XR_KAPPAMASK_WEIGHTS_URL", (tmp_path / "gone").as_uri())
+    with pytest.raises(FileNotFoundError, match="download"):
+        xk.fetch_weights("L2A")
+    assert not list(cache.iterdir())
+    with pytest.raises(ValueError, match="level"):
+        xk.fetch_weights("L3A")
+
+
+def test_the_first_mask_fetches_the_network(tmp_path, monkeypatch):
+    cache = _served(tmp_path, monkeypatch)
+    core._session.cache_clear()
+    with pytest.raises(Exception) as caught:                                      # the stand-in is no ONNX file
+        xk.kappamask(*_scene()).compute()
+    assert not isinstance(caught.value, FileNotFoundError)
+    assert (cache / "l2a_deeplabv3plus.onnx").exists()
+    core._session.cache_clear()
+
+
 @pytest.mark.skipif(not xk.weights_path("L2A").exists(), reason="needs the converted network")
 def test_the_real_network_labels_every_pixel():
     core._session.cache_clear()
